@@ -443,9 +443,11 @@ class FakeTransport:
             lambda url, headers, timeout: (200, b'{"status":"success"}', {})
         )
         self.calls: list[tuple[str, dict, float]] = []
+        self.sent: list[tuple[str, bytes | None]] = []  # (method, body) of each call
 
-    def __call__(self, url, headers, timeout):
+    def __call__(self, url, headers, timeout, body=None, method="GET"):
         self.calls.append((url, headers, timeout))
+        self.sent.append((method, body))
         return self.handler(url, headers, timeout)
 
 
@@ -823,6 +825,122 @@ class RunMain(unittest.TestCase):
 
 
 # --- the real transport, against a server on 127.0.0.1 ---------------------------------------------------------
+class WriteTests(Tree):
+    ALLOW = (
+        ("POST", re.compile(r"/issue")),
+        ("PUT", re.compile(r"/issue/[A-Z]+-[0-9]+")),
+    )
+
+    def client(self, handler=None, **kwargs):
+        self.fake = FakeTransport(handler)
+        kwargs.setdefault("write_allow", self.ALLOW)
+        return lib.Client(self.endpoint(), self.clock, self.fake, **kwargs)
+
+    def test_a_write_on_the_allow_list_is_sent_with_its_method_and_body(self):
+        reply = self.client().send("POST", "/issue", body=b'{"a":1}')
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(self.fake.sent, [("POST", b'{"a":1}')])
+        url, headers, _ = self.fake.calls[0]
+        self.assertEqual(url, "https://api.example.nsls2.bnl.gov/issue")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.client().send("PUT", "/issue/AB-12", body=b"{}")
+        self.assertEqual(self.fake.sent[0][0], "PUT")
+
+    def test_a_get_still_goes_out_as_before_with_no_method_argument(self):
+        client = self.client()
+        client.get_json("/a")
+        self.assertEqual(self.fake.sent, [("GET", None)])
+
+    def test_without_a_write_allow_list_every_write_is_refused(self):
+        self.fake = FakeTransport()
+        client = lib.Client(self.endpoint(), self.clock, self.fake)
+        exc = self.exit_of(client.send, "POST", "/issue", body=b"{}")
+        self.assertEqual(exc.code, 2)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_write_to_another_path_or_with_another_method_is_refused(self):
+        client = self.client()
+        for method, path in (
+            ("POST", "/other"),
+            ("PUT", "/issue"),
+            ("POST", "/issue/AB-1"),
+            ("PUT", "/issue/ab-1"),
+        ):
+            with self.subTest(method=method, path=path):
+                exc = self.exit_of(client.send, method, path, body=b"{}")
+                self.assertEqual(exc.code, 2)
+                self.assertIn("write allow list", exc.message)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_delete_and_patch_cannot_be_sent_even_if_listed(self):
+        client = self.client(
+            write_allow=[
+                ("DELETE", re.compile(r"/issue")),
+                ("PATCH", re.compile(r".*")),
+            ]
+        )
+        for method in ("DELETE", "PATCH", "GET", "post"):
+            with self.subTest(method=method):
+                exc = self.exit_of(client.send, method, "/issue")
+                self.assertEqual(exc.code, 2)
+                self.assertIn("only POST and PUT", exc.message)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_get_does_not_use_the_write_allow_list_and_the_reverse(self):
+        client = self.client(allow=[re.compile(r"/read")])
+        exc = self.exit_of(client.get_json, "/issue")
+        self.assertIn("not on the allow list", exc.message)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_write_cannot_move_the_token_to_another_host(self):
+        client = self.client(write_allow=[("POST", re.compile(r".*"))])
+        for path in ("@evil.example/x", "issue"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.exit_of(client.send, "POST", path, body=b"{}").code, 2
+                )
+        self.assertEqual(self.fake.calls, [])
+
+    def test_writes_are_paced_like_reads_and_a_redirect_is_not_followed(self):
+        client = self.client(
+            handler=lambda *a: (302, b"", {"location": "https://evil"})
+        )
+        for _ in range(3):
+            reply = client.send("POST", "/issue", body=b"{}")
+            self.assertEqual(reply.status, 302)
+        self.assertEqual(len(self.clock.sleeps), 1)
+        self.assertEqual(len(self.fake.calls), 3)
+
+    def test_a_401_on_a_write_stops_the_command_like_a_read(self):
+        client = self.client(handler=lambda *a: (401, b"{}", {}))
+        exc = self.exit_of(client.send, "POST", "/issue", body=b"{}")
+        self.assertIn("Token rejected", exc.message)
+
+    def test_the_token_loader_replaces_the_jwt_check_and_the_token_is_still_bearer(
+        self,
+    ):
+        calls = []
+
+        def loader():
+            calls.append("load")
+            return "opaque-token-value"
+
+        client = self.client(token_loader=loader)
+        self.token_file.write_text("not a jwt")  # the default loader would refuse this
+        client.get_json("/a")
+        client.send("POST", "/issue", body=b"{}")
+        self.assertEqual(calls, ["load"])  # once per client
+        for _url, headers, _timeout in self.fake.calls:
+            self.assertEqual(headers["Authorization"], "Bearer opaque-token-value")
+
+    def test_the_default_still_reads_a_jwt_and_sends_it_as_bearer(self):
+        self.client().get_json("/a")
+        self.assertEqual(
+            self.fake.calls[0][1]["Authorization"],
+            f"Bearer {self.token_file.read_text()}",
+        )
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -836,6 +954,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        self.do_GET()
+
+    do_PUT = do_DELETE = do_PATCH = do_POST
 
     def do_GET(self):
         self.server.requests.append((self.path, dict(self.headers)))
@@ -906,6 +1029,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/echo":
             length = int(self.headers.get("Content-Length", 0))
             self.reply(200, self.rfile.read(length), {"X-Method": self.command})
+        elif path == "/hangup":
+            self.close_connection = True  # no answer at all
         elif path == "/served":
             self.reply(500, b"oops", {"Served-By": "node-9"})
         else:
@@ -1060,6 +1185,33 @@ class RealTransport(unittest.TestCase):
             (status, body, headers["x-method"]),
             (200, b'{"query":{"match_all":{}}}', "GET"),
         )
+
+    def test_post_and_put_carry_their_method_and_body(self):
+        for method in ("POST", "PUT"):
+            with self.subTest(method=method):
+                status, body, headers = self.transport(
+                    self.base + "/echo",
+                    {"Content-Type": "application/json"},
+                    5,
+                    b'{"a":1}',
+                    method,
+                )
+                self.assertEqual(
+                    (status, body, headers["x-method"]), (200, b'{"a":1}', method)
+                )
+
+    def test_other_methods_are_refused_before_any_request(self):
+        for method in ("DELETE", "PATCH", "HEAD", "get", ""):
+            with self.subTest(method=method), self.assertRaises(ConnectionError):
+                self.transport(self.base + "/echo", {}, 5, b"{}", method)
+        self.assertEqual(self.server.requests, [])
+
+    def test_a_write_on_a_connection_the_server_closed_is_not_repeated(self):
+        self.get("/stale")
+        with self.assertRaises(ConnectionError):
+            self.transport(self.base + "/echo", {}, 5, b"{}", "POST")
+        self.assertEqual(len(self.server.requests), 1)  # only the GET arrived
+        self.assertEqual(self.get("/ok")[0], 200)  # and a read still recovers
 
     def test_a_redirect_is_returned_not_followed(self):
         status, _, headers = self.get("/redirect")

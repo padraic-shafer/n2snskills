@@ -14,8 +14,11 @@ What it guarantees, so that a script does not have to:
   local copy of the file is edited.
 - The token is read from its file, checked for its expiry, held in memory and sent in a header. It is never printed,
   put on a command line or written anywhere.
-- Only GET requests are made, to paths the script allows. Redirects are not followed and no proxy is used. Every
-  request has an overall time limit, and an answer is read in pieces so that a slow trickle cannot outlast it.
+- Only GET requests are made, to paths the script allows. A script that must change something passes an allow list of
+  (method, path) pairs to `Client(write_allow=...)` and calls `Client.send`: only POST and PUT can be sent, only to
+  those exact paths, and a write is never repeated by the library. There is no DELETE. Redirects are not followed and
+  no proxy is used. Every request has an overall time limit, and an answer is read in pieces so that a slow trickle
+  cannot outlast it.
 - One HTTPS connection is kept for all of a command's requests, and answers are requested compressed.
 """
 
@@ -44,6 +47,9 @@ MAX_BODY = 100 * 2**20  # bytes read from one answer, and from it once decompres
 MIN_GAP_NS = 100_000_000  # the shared services get at least 0.1 s between requests of one command, ...
 FREE_REQUESTS = 2  # ... but the first two go back to back, so a command that needs two is not slowed down
 RETRYABLE = frozenset({500, 502, 503, 504})
+WRITE_METHODS = frozenset(
+    {"POST", "PUT"}
+)  # the only methods besides GET that a Client can send
 TOKEN_MARGIN = 120  # seconds: a token that expires sooner counts as expired
 UNIT_NS = {"s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9, "d": 86400 * 10**9}
 EASTERN = "America/New_York"
@@ -443,7 +449,8 @@ LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class Transport:
-    """GET requests over one kept-alive connection per host. It never follows a redirect and uses no proxy.
+    """Requests over one kept-alive connection per host. It never follows a redirect and uses no proxy. GET is the
+    default; POST and PUT are sent only when asked for (see Client.send), and no other method is.
 
     `tls=False` exists for the tests, which talk to a server on 127.0.0.1: it is refused for any other host, and the
     site file can only ever give https URLs, so nothing a user can set reaches it.
@@ -464,10 +471,15 @@ class Transport:
         headers: dict[str, str],
         timeout: float,
         body: bytes | None = None,
+        method: str = "GET",
     ) -> tuple[int, bytes, dict[str, str]]:
         """Returns (status, body, headers with lower-case names); raises TimeoutError or ConnectionError."""
         import http.client  # loaded when the first request is made, not for --help
 
+        if method != "GET" and method not in WRITE_METHODS:
+            raise ConnectionError(
+                "refusing an HTTP method that is not GET, POST or PUT"
+            )
         parts = urlsplit(url)
         if parts.scheme != ("https" if self.tls else "http") or not parts.hostname:
             raise ConnectionError("refusing a URL that is not https")
@@ -480,7 +492,7 @@ class Transport:
             reused = parts.netloc in self._connections
             connection = self._connection(parts, timeout)
             try:
-                connection.request("GET", target, body=body, headers=send)
+                connection.request(method, target, body=body, headers=send)
                 response = connection.getresponse()
                 try:
                     body = self._read(response, connection, deadline)
@@ -511,8 +523,9 @@ class Transport:
                 ConnectionResetError,
             ) as exc:
                 self._drop(parts.netloc)
-                if reused and attempt == 0:
-                    continue  # a kept-alive connection the server closed meanwhile: connect again once
+                if reused and attempt == 0 and method == "GET":
+                    continue  # a kept-alive connection the server closed meanwhile: connect again once.
+                    # Never for a write: it may have been carried out, and only the caller can check.
                 raise ConnectionError(str(exc) or type(exc).__name__) from None
             except AnswerTooLarge:
                 self._drop(parts.netloc)
@@ -635,7 +648,9 @@ class Reply(NamedTuple):
 
 
 class Client:
-    """GET requests to one endpoint, with the token in a header, a time limit and a pause between requests."""
+    """Requests to one endpoint, with the token in a header, a time limit and a pause between requests. GET by
+    default; `send` makes the writes that `write_allow` names. A service whose token is not a JWT (an opaque API
+    token, still sent as a Bearer token) passes `token_loader`, which returns the token or stops the command."""
 
     def __init__(
         self,
@@ -648,6 +663,8 @@ class Client:
         forbidden_note: str = "",
         token_messages: dict[str, str] | None = None,
         check_auth: bool = True,
+        write_allow: Iterable[tuple[str, re.Pattern[str]]] | None = None,
+        token_loader: Callable[[], str] | None = None,
     ):
         self.where = where
         self.clock = clock or Clock()
@@ -658,6 +675,8 @@ class Client:
             token_messages  # the texts of load_token, if they are not the standard ones
         )
         self.check_auth = check_auth  # False: the caller judges a 401 or 403 itself
+        self.write_allow = tuple(write_allow) if write_allow is not None else ()
+        self.token_loader = token_loader
         self.headers = headers or {}  # sent with every request, such as Accept
         self.forbidden_note = forbidden_note  # added to the 403 message, such as ", or this host is not allowed"
         self.deadline_ns: int | None = (
@@ -678,8 +697,12 @@ class Client:
         if self.where.token_file is None:
             return dict(self.headers)
         if self._token is None:
-            self._token = load_token(
-                self.where, self.clock, self.token_label, self.token_messages
+            self._token = (
+                self.token_loader()
+                if self.token_loader
+                else load_token(
+                    self.where, self.clock, self.token_label, self.token_messages
+                )
             )
         # Built for every request, so a header the caller changes between requests (Accept) is sent.
         return {**self.headers, "Authorization": f"Bearer {self._token}"}
@@ -705,9 +728,43 @@ class Client:
         body: bytes | None = None,
     ) -> tuple[int, bytes, dict[str, str]]:
         """Like get, but the answer is bytes: for a file."""
-        if self.allow is not None and not any(p.fullmatch(path) for p in self.allow):
+        return self._fetch("GET", path, params, timeout, body)
+
+    def send(
+        self,
+        method: str,
+        path: str,
+        params: Iterable[tuple[str, str]] = (),
+        timeout: float | None = None,
+        body: bytes | None = None,
+    ) -> Reply:
+        """POST or PUT one path with a JSON body. Refused before any request unless `write_allow` names this method
+        and path. The library never repeats a write: what to do after a failed one is for the caller to decide."""
+        if method not in WRITE_METHODS:
+            die(f"refusing the method {method}: only POST and PUT can be sent", 2)
+        status, raw, headers = self._fetch(method, path, params, timeout, body)
+        return Reply(status, raw.decode("utf-8", "replace"), headers)
+
+    def _fetch(
+        self,
+        method: str,
+        path: str,
+        params: Iterable[tuple[str, str]],
+        timeout: float | None,
+        body: bytes | None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        if method == "GET":
+            allowed = self.allow is None or any(p.fullmatch(path) for p in self.allow)
+        else:
+            allowed = any(
+                m == method and p.fullmatch(path) for m, p in self.write_allow
+            )
+        if not allowed:
             die(
-                f"refusing a request to a path that is not on the allow list: {path}", 2
+                f"refusing a request to a path that is not on the allow list: {path}"
+                if method == "GET"
+                else f"refusing {method} {path}: not on the write allow list",
+                2,
             )
         query = urlencode(list(params))
         url = f"{self.where.base}{path}" + (f"?{query}" if query else "")
@@ -731,7 +788,9 @@ class Client:
             limit = min(limit, max(1.0, left))
         self._last_ns = self.clock.now_ns()
         try:
-            if body is None:
+            if method != "GET":
+                status, raw, reply = self.transport(url, headers, limit, body, method)
+            elif body is None:
                 status, raw, reply = self.transport(url, headers, limit)
             else:
                 status, raw, reply = self.transport(url, headers, limit, body)
